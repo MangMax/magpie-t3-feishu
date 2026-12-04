@@ -138,7 +138,9 @@
     const safe={events:count(c?.events),normalized:count(c?.normalized),filtered:count(c?.filtered),accepted:count(d?.accepted),unbound:count(d?.unbound),duplicate:count(d?.duplicate),stale:count(d?.stale),invalid:count(d?.invalid),notRunning:count(d?.notRunning)};
     $('diag-events').textContent=d?String(safe.events):'暂无数据';$('diag-accepted').textContent=d?String(safe.accepted):'暂无数据';
     const t=d?.t3,op=labelFor(operationNames,t?.operation),outcome=labelFor(outcomeNames,t?.outcome);
-    $('diag-t3').textContent=op&&outcome?op+' · '+outcome:'尚未调用';
+    const mode=d?.t3Events==='stream'?'stream':d?.t3Events==='polling'?'polling':null;
+    const delivery=mode==='stream'?'事件推送':mode==='polling'?'轮询兜底':null;
+    $('diag-t3').textContent=[delivery,op&&outcome?op+' · '+outcome:null].filter(Boolean).join(' · ')||'尚未调用';
     $('diag-decision').textContent='最近消息判断：'+(labelFor(decisionNames,d?.lastDecision)||'尚无记录');
     let next;
     if(!d)next='当前服务未提供消息诊断。请更新插件并重新打开页面；原有配置不会因此变更。';
@@ -158,7 +160,7 @@
     $('diag-time').textContent='最近事件：'+moment(c?.lastEventAt)+' · 最近白名单判断：'+moment(d?.lastReceivedAt);
     // Whitelist the copied diagnostic surface. Never stringify raw status,
     // pending jobs, remote errors, or unrecognized diagnostic keys.
-    $('status').textContent=JSON.stringify({enabled:s.enabled===true,running:s.running===true,...safe,lastDecision:labelFor(decisionNames,d?.lastDecision)||null,t3:op&&outcome?{operation:op,outcome}:null},null,2);
+    $('status').textContent=JSON.stringify({enabled:s.enabled===true,running:s.running===true,...safe,lastDecision:labelFor(decisionNames,d?.lastDecision)||null,t3Events:mode,t3:op&&outcome?{operation:op,outcome}:null},null,2);
   }
   async function refresh(){
     if(refreshing)return;regionState('view-overview',runtimeReady?'refreshing':'initial');refreshing=true;$('refresh').disabled=true;busy('refresh',true);busy('runtime',true);

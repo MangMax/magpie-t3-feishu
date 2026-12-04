@@ -3,8 +3,22 @@ import {ensureStats,addStat,finishStats,statsSummary} from './stats.mjs';
 export const requestId=id=>'magpie-feishu-'+createHash('sha256').update(id).digest('hex');
 export function chunks(text,size=3000){const points=Array.from(text);return Array.from({length:Math.ceil(points.length/size)},(_,i)=>points.slice(i*size,(i+1)*size).join(''));}
 export class Bridge {
-  constructor({store,t3,channel,config,clock=Date.now}){Object.assign(this,{store,t3,channel,config,clock});this.running=false;this.busy=false;this.state={jobs:[],seen:{}};this.error=null;this.observed={accepted:0,unbound:0,duplicate:0,stale:0,invalid:0,notRunning:0,lastReceivedAt:null,lastDecision:null,t3:null};}
-  async start(){this.state=await this.store.read('state',{jobs:[],seen:{}});ensureStats(this.state,this.clock());this.running=true;await this.channel.start(m=>this.accept(m));this.timer=setInterval(()=>this.tick().catch(()=>{}),3000);this.timer.unref?.();void this.tick().catch(()=>{});}
+  constructor({store,t3,channel,config,clock=Date.now}){Object.assign(this,{store,t3,channel,config,clock});this.running=false;this.busy=false;this.state={jobs:[],seen:{}};this.error=null;this.eventActive=false;this.waitAt=new Map();this.wakeAgain=false;this.observed={accepted:0,unbound:0,duplicate:0,stale:0,invalid:0,notRunning:0,lastReceivedAt:null,lastDecision:null,t3:null};}
+  async start(){this.state=await this.store.read('state',{jobs:[],seen:{}});ensureStats(this.state,this.clock());this.running=true;await this.channel.start(m=>this.accept(m));this.timer=setInterval(()=>this.tick().catch(()=>{}),3000);this.timer.unref?.();void this.tick().catch(()=>{});
+    if(this.t3.watchSettlements&&this.config.bindings.length){
+      this.eventController=new AbortController();
+      this.eventTask=this.t3.watchSettlements([...new Set(this.config.bindings.map(b=>b.threadId))],{
+        signal:this.eventController.signal,
+        onState:active=>{if(!this.running)return;this.eventActive=active;if(!active){this.waitAt.clear();this.wake();}},
+        onSettled:({threadId,runId})=>{
+          if(!this.running)return;
+          const job=this.state.jobs.find(j=>j.phase==='waiting'&&j.threadId===threadId&&j.runId===runId);
+          if(job){this.waitAt.delete(job.id);this.wake();}
+        }
+      }).catch(()=>{if(this.running){this.eventActive=false;this.waitAt.clear();this.wake();}});
+    }
+  }
+  wake(){if(this.busy){this.wakeAgain=true;return;}void this.tick().catch(()=>{});}
   async save(){try{for(const job of this.state.jobs)finishStats(this.state,job,this.clock());await this.store.write('state',this.state);}catch{this.running=false;this.error='本地状态保存失败；已停止桥接，避免重复执行。';throw new Error('State persistence failed');}}
   async accept(m){
     this.observed.lastReceivedAt=this.clock();
@@ -37,7 +51,7 @@ export class Bridge {
       const now=this.clock();for(const [id,at] of Object.entries(this.state.seen))if(now-at>2*86400000)delete this.state.seen[id];
       this.state.jobs=this.state.jobs.filter(j=>j.phase!=='done'||now-j.createdAt<2*86400000);
       await this.save();
-    }finally{this.busy=false;}
+    }finally{this.busy=false;if(this.wakeAgain){this.wakeAgain=false;queueMicrotask(()=>this.wake());}}
   }
   async callT3(operation,name,args){
     this.observed.t3={operation,outcome:'pending',at:this.clock()};
@@ -55,9 +69,11 @@ export class Bridge {
       j.runId=r.runId;j.phase='waiting';j.message=null;await this.save();
     }
     if(j.phase==='waiting'){
+      if(this.eventActive&&this.clock()-(this.waitAt.get(j.id)??-Infinity)<30000)return;
+      if(this.eventActive)this.waitAt.set(j.id,this.clock());
       const r=await this.callT3('wait','t3_thread_wait',this.args(j,{runId:j.runId,timeoutMs:1}));
       if(r.runId!==j.runId||r.timedOut||!['completed','failed','cancelled','interrupted','rolled_back'].includes(r.status))return;
-      j.runOutcome=r.status;if(j.statsVersion===1&&!j.statsRunFinished){j.statsRunFinished=true;const key={completed:'runCompleted',failed:'runFailed',cancelled:'runCancelled',interrupted:'runInterrupted',rolled_back:'runRolledBack'}[r.status];if(key)addStat(this.state,key,1,this.clock());}j.phase='reading';j.cursor??=-1;j.parts=[];await this.save();
+      this.waitAt.delete(j.id);j.runOutcome=r.status;if(j.statsVersion===1&&!j.statsRunFinished){j.statsRunFinished=true;const key={completed:'runCompleted',failed:'runFailed',cancelled:'runCancelled',interrupted:'runInterrupted',rolled_back:'runRolledBack'}[r.status];if(key)addStat(this.state,key,1,this.clock());}j.phase='reading';j.cursor??=-1;j.parts=[];await this.save();
     }
     if(j.phase==='reading'){
       // Traverse fully, but never forward a different run or user/tool text.
@@ -87,6 +103,6 @@ export class Bridge {
     }
   }
   stats(range=30){return statsSummary(this.state,this.clock(),range);}
-  status(){return {diagnostics:{...structuredClone(this.observed),channel:this.channel.diagnostics?.()||null},running:this.running,channelConnection:this.channel.status?.()||'unknown',error:this.error,pending:this.state.jobs.filter(j=>j.phase!=='done').map(j=>({id:j.id,threadId:j.threadId,phase:j.phase,reason:j.reason||null})),completed:this.state.jobs.filter(j=>j.phase==='done').length};}
-  async stop(){this.running=false;clearInterval(this.timer);await this.channel.stop();while(this.busy)await new Promise(r=>setTimeout(r,50));await this.t3.close();}
+  status(){return {diagnostics:{...structuredClone(this.observed),t3Events:this.eventActive?'stream':'polling',channel:this.channel.diagnostics?.()||null},running:this.running,channelConnection:this.channel.status?.()||'unknown',error:this.error,pending:this.state.jobs.filter(j=>j.phase!=='done').map(j=>({id:j.id,threadId:j.threadId,phase:j.phase,reason:j.reason||null})),completed:this.state.jobs.filter(j=>j.phase==='done').length};}
+  async stop(){this.running=false;clearInterval(this.timer);this.eventController?.abort();await this.eventTask;await this.channel.stop();while(this.busy)await new Promise(r=>setTimeout(r,50));await this.t3.close();}
 }
