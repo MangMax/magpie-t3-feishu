@@ -1,3 +1,5 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { streamT3Settlements } from './t3-events.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 export function proxyURL(addr,name) {
@@ -18,6 +20,20 @@ export class T3Client {
   async call(name,args){
     try{await this.connect();const r=await this.client.callTool({name,arguments:args},undefined,{timeout:40000});return decodeToolResult(r);
     }catch(e){await this.close();throw new Error('T3 MCP unavailable or incompatible; check Magpie OAuth and tool version');}
+  }
+  async watchSettlements(threadIds,options){
+    let retry=3000;
+    while(!options.signal.aborted){
+      let connected=false;
+      try{await streamT3Settlements(this.url,threadIds,{...options,onState:active=>{
+        if(active)connected=true;
+        options.onState(active);
+      }});}catch{/* Older servers and disconnected proxies stay on tool polling. */}
+      if(options.signal.aborted)break;
+      if(connected)retry=3000;
+      await delay(retry,undefined,{signal:options.signal,ref:false}).catch(()=>{});
+      retry=Math.min(retry*2,60000);
+    }
   }
   async close(){const c=this.client;this.client=null;await c?.close().catch(()=>{});}
 }
